@@ -78,7 +78,8 @@ if answer is NOTHING:
 | `keep_listening()` | active again (and `mycroft.mic.listen` on a listener without modes) |
 | `wait_listening(until)` | wait `answer_seconds`, listening on |
 | `wait_with_reminders(until, reminders=2)` | the same, with "take your time" and "are you still there?" |
-| `wait_patiently()` / `answered()` / `done_waiting()` | for skills whose answers come by converse; uses the skill's scheduler |
+| `wait_patiently()` / `answered()` / `done_waiting()` | for skills whose answers come by converse; uses the skill's scheduler. `listen=False`: only the reminders (music playing on a device without echo cancellation) |
+| `ask_patiently(dialog, reminders=2)` | `get_response()`, patiently: hybrid while it waits, the reminders, the mode as before afterwards |
 
 ## Settings
 

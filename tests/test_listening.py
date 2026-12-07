@@ -123,7 +123,7 @@ def test_a_converse_skill_is_reminded_then_waits_quietly(bus):
     sent, _ = listener(bus, "wakeword")
     s = Skill(bus)
     s.wait_patiently()
-    assert sent == ["hybrid"]
+    assert sent == ["hybrid"] and s.activated == 1
     for _ in range(3):                                       # 9 quiet seconds
         s.tick()
     assert s.spoken == [s.spoken[0]] and s.spoken[0] in line_all("take_your_time", "da-DK")
@@ -185,3 +185,32 @@ def test_every_emkay_language(lang):
 def line_all(name, lang):
     path = LOCALE / lang / f"{name}.dialog"
     return [s.strip() for s in path.read_text(encoding="utf-8").splitlines() if s.strip()] if path.is_file() else []
+
+
+def test_get_response_patiently(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    s.config_core = {"skills": {"get_response_timeout": 20}}
+    asked = {}
+
+    def get_response(dialog, data=None, **kw):
+        asked.update(kw, dialog=dialog)
+        assert sent == ["hybrid"]
+        for _ in range(9):                                   # 27 quiet seconds
+            if "patient_listening.tick" in s.scheduled:
+                s.tick()
+        return "a cat"
+    s.get_response = get_response
+    assert s.ask_patiently("which") == "a cat"
+    assert asked["num_retries"] == 2 and asked["dialog"] == "which"   # 3 x 9 s / 20 s
+    assert len(s.spoken) == 2                                # take your time, still there – no "waiting"
+    assert sent == ["hybrid", "wakeword"] and not s.scheduled
+
+
+def test_reminders_only_with_the_wake_word(bus):
+    sent, opened = listener(bus, "wakeword")
+    s = Skill(bus)
+    s.wait_patiently(listen=False)
+    for _ in range(3):
+        s.tick()
+    assert sent == [] and opened == [] and len(s.spoken) == 1

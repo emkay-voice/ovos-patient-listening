@@ -58,6 +58,7 @@ only, and the wake word during the music.
 """
 from __future__ import annotations
 
+import math
 import queue
 import random
 import threading
@@ -144,6 +145,8 @@ class PatientListening:
                 "waited": 0.0,
                 "round": 0,
                 "remind": True,
+                "reminders": len(REMINDERS),
+                "asking": False,     # get_response waits: it ends the wait itself
             }
         return st
 
@@ -281,15 +284,49 @@ class PatientListening:
 
     # ---- a skill whose answers come by converse --------------------------------------
 
-    def wait_patiently(self, remind: bool = True, message: Optional[Message] = None):
+    def wait_patiently(self, remind: bool = True, listen: bool = True, message: Optional[Message] = None):
         """Call after asking (``speak(..., expect_response=True)``): listen
         without the wake word until :meth:`answered`, with the reminders after
         each quiet ``answer_seconds`` (unless ``remind`` is False), and after
-        them wait quietly – the wake word again. Uses the skill's scheduler."""
+        them wait quietly – the wake word again. Uses the skill's scheduler.
+
+        ``listen=False``: only the reminders, with the wake word – for a skill
+        playing music on a device that would hear it (no echo cancellation)."""
         st = self._pl()
-        self.listen_on(message)
-        st.update(waiting=True, waited=0.0, round=0, remind=remind)
+        if listen:
+            self.listen_on(message)
+        else:
+            self.listen_as_before()
+        st.update(waiting=True, waited=0.0, round=0, remind=remind, reminders=len(REMINDERS), asking=False)
+        try:
+            self.activate()                   # what is said comes to converse first
+        except Exception:
+            pass
         self._pl_next_tick()
+
+    def ask_patiently(self, dialog: str = "", data: Optional[dict] = None, reminders: int = 2,
+                      **kwargs) -> Optional[str]:
+        """``get_response()``, patiently: listening without the wake word while
+        it waits, "take your time" and "are you still there?" after each quiet
+        ``answer_seconds`` (up to ``reminders``), and the listener's mode as
+        before afterwards. get_response waits about ``answer_seconds`` times
+        (reminders + 1) in all. Other keyword arguments go to get_response."""
+        st = self._pl()
+        try:
+            per_try = float(self.config_core.get("skills", {}).get("get_response_timeout", 20))
+        except Exception:
+            per_try = 20.0
+        total = self._pl_setting("answer_seconds") * (max(0, reminders) + 1)
+        kwargs.setdefault("num_retries", max(1, math.ceil(total / max(per_try, 1.0))))
+        self.listen_on()
+        st.update(waiting=True, waited=0.0, round=0, remind=reminders > 0,
+                  reminders=min(max(0, reminders), len(REMINDERS)), asking=True)
+        self._pl_next_tick()
+        try:
+            return self.get_response(dialog, data, **kwargs)
+        finally:
+            self.answered()
+            self.listen_as_before()
 
     def answered(self):
         """An answer came: stop the reminders (the listening mode stays, for
@@ -326,7 +363,10 @@ class PatientListening:
         if st["waited"] >= self._pl_setting("answer_seconds"):
             st["waited"] = 0.0
             st["round"] += 1
-            if st["round"] > len(REMINDERS):
+            if st["round"] > st["reminders"]:
+                if st["asking"]:              # get_response gives up by itself
+                    st["waiting"] = False
+                    return
                 if st["remind"]:
                     self._pl_say("waiting")
                 self.done_waiting()
