@@ -323,7 +323,9 @@ class PatientListening:
                   reminders=min(max(0, reminders), len(REMINDERS)), asking=True)
         self._pl_next_tick()
         try:
-            return self.get_response(dialog, data, **kwargs)
+            if data is not None:
+                kwargs["data"] = data
+            return self.get_response(dialog, **kwargs)
         finally:
             self.answered()
             self.listen_as_before()
