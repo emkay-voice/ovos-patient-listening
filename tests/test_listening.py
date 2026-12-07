@@ -1,0 +1,187 @@
+import json
+import queue
+import threading
+from pathlib import Path
+
+import pytest
+from ovos_bus_client.message import Message
+from ovos_utils.fakebus import FakeBus
+
+from ovos_patient_listening import NOTHING, PatientListening, line, LOCALE
+
+LANGS = json.loads((Path(__file__).parent / "languages.json").read_text())["languages"]
+
+
+class Skill(PatientListening):
+    """Just enough of an OVOS skill."""
+    answer_seconds = 9
+    listen_every = 3
+
+    def __init__(self, bus):
+        self.bus, self.settings, self.lang = bus, {}, "da-DK"
+        self.spoken, self.activated, self.scheduled = [], 0, {}
+
+    def activate(self):
+        self.activated += 1
+
+    def speak(self, text, wait=False):
+        self.spoken.append(text)
+
+    def schedule_event(self, handler, when, name=None):
+        self.scheduled[name] = (handler, when)
+
+    def cancel_scheduled_event(self, name):
+        self.scheduled.pop(name, None)
+
+    def tick(self):
+        handler, _ = self.scheduled.pop("patient_listening.tick")
+        handler()
+
+
+def listener(bus, mode):
+    sent = []
+    if mode is not None:
+        bus.on("recognizer_loop:state.get",
+               lambda m: bus.emit(m.reply("recognizer_loop:state", {"mode": mode, "state": "wait_ww"})))
+    bus.on("recognizer_loop:state.set", lambda m: sent.append(m.data["mode"]))
+    opened = []
+    bus.on("mycroft.mic.listen", lambda m: opened.append(1))
+    return sent, opened
+
+
+@pytest.fixture
+def bus():
+    return FakeBus()
+
+
+def test_wakeword_becomes_hybrid_and_back(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    assert s.listen_on() is True and sent == ["hybrid"]
+    assert s.listen_on() is True and sent == ["hybrid"]       # asked once only
+    s.listen_as_before()
+    assert sent == ["hybrid", "wakeword"]
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "continuous"])
+def test_a_listener_that_listens_on_is_left_alone(bus, mode):
+    sent, _ = listener(bus, mode)
+    s = Skill(bus)
+    assert s.listen_on() is True
+    s.listen_as_before()
+    assert sent == []
+
+
+def test_sleeping_is_left_alone(bus):
+    sent, opened = listener(bus, "sleeping")
+    s = Skill(bus)
+    assert s.listen_on() is False
+    s.keep_listening()
+    assert sent == [] and opened == []
+
+
+def test_without_modes_the_microphone_is_opened_again(bus):
+    sent, opened = listener(bus, None)
+    s = Skill(bus)
+    assert s.listen_on() is False
+    s.keep_listening()
+    assert opened == [1] and s.activated == 1 and sent == []
+
+
+def test_a_late_answer_is_waited_for(bus):
+    listener(bus, "wakeword")
+    s = Skill(bus)
+    s.listen_on()
+    heard = queue.Queue()
+    threading.Timer(4, lambda: heard.put("e4")).start()
+    assert s.wait_listening(lambda t: heard.get(timeout=t)) == "e4"
+    assert s.activated == 1                                  # after 3 seconds
+
+
+def test_the_setting_wins(bus):
+    s = Skill(bus)
+    s.settings["answer_seconds"] = 3
+    assert s.wait_listening(lambda t: NOTHING) is NOTHING and s.activated == 0
+
+
+def test_reminders_then_nothing(bus, monkeypatch):
+    s = Skill(bus)
+    monkeypatch.setattr(s, "wait_listening", lambda until, still=None: NOTHING)
+    assert s.wait_with_reminders(lambda t: NOTHING) is NOTHING
+    assert s.spoken[0] in line_all("take_your_time", "da-DK")
+    assert s.spoken[1] in line_all("still_there", "da-DK") and len(s.spoken) == 2
+
+
+def test_no_reminders_for_a_yes_or_no(bus, monkeypatch):
+    s = Skill(bus)
+    monkeypatch.setattr(s, "wait_listening", lambda until, still=None: NOTHING)
+    s.wait_with_reminders(lambda t: NOTHING, reminders=0)
+    assert s.spoken == []
+
+
+def test_a_converse_skill_is_reminded_then_waits_quietly(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    s.wait_patiently()
+    assert sent == ["hybrid"]
+    for _ in range(3):                                       # 9 quiet seconds
+        s.tick()
+    assert s.spoken == [s.spoken[0]] and s.spoken[0] in line_all("take_your_time", "da-DK")
+    for _ in range(3):
+        s.tick()
+    assert s.spoken[1] in line_all("still_there", "da-DK")
+    for _ in range(3):
+        s.tick()
+    assert s.spoken[2] in line_all("waiting", "da-DK")
+    assert sent == ["hybrid", "wakeword"] and not s.scheduled  # the wake word again
+
+
+def test_an_answer_stops_the_reminders_and_keeps_the_mode(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    s.wait_patiently()
+    s.tick()
+    s.answered()
+    assert not s.scheduled and sent == ["hybrid"]
+    s.wait_patiently()                                       # the next question
+    assert sent == ["hybrid"]
+    s.done_waiting()
+    assert sent == ["hybrid", "wakeword"]
+
+
+def test_quiet_waiting_without_reminders(bus):
+    listener(bus, "wakeword")
+    s = Skill(bus)
+    s.wait_patiently(remind=False)
+    for _ in range(9):
+        s.tick()
+    assert s.spoken == [] and not s.scheduled
+
+
+def test_the_skills_own_line_wins(bus):
+    class Renderer:
+        templates = {"take_your_time": ["x"]}
+
+        def render(self, name):
+            return "Tænk over dit træk."
+    s = Skill(bus)
+    s.dialog_renderer = Renderer()
+    assert s.patience_line("take_your_time") == "Tænk over dit træk."
+    assert s.patience_line("still_there") in line_all("still_there", "da-DK")
+
+
+def test_language_falls_back():
+    assert line("waiting", "da-dk") in line_all("waiting", "da-DK")
+    assert line("waiting", "pt") in line_all("waiting", "pt-BR") + line_all("waiting", "pt-PT")
+    assert line("waiting", "xx-YY") in line_all("waiting", "en-US")
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_every_emkay_language(lang):
+    for name in ("take_your_time", "still_there", "waiting"):
+        assert line_all(name, lang), f"{lang}/{name}.dialog"
+
+
+def line_all(name, lang):
+    path = LOCALE / lang / f"{name}.dialog"
+    return [s.strip() for s in path.read_text(encoding="utf-8").splitlines() if s.strip()] if path.is_file() else []

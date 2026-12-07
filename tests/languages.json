@@ -1,0 +1,6 @@
+{
+  "_comment": "The languages Emkay supports – see guide/languages.md. machine_translated: in on purpose, machine translated and only loosely read through by a native Dane.",
+  "languages": ["ca-ES", "da-DK", "de-DE", "en-US", "es-ES", "eu-ES", "fr-FR", "gl-ES", "it-IT", "nb-NO", "nl-NL", "pt-BR", "pt-PT", "sv-SE"],
+  "machine_translated": ["nb-NO", "sv-SE"],
+  "translate_from": {"nb-NO": "da-DK", "sv-SE": "en-US"}
+}
