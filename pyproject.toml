@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ovos-patient-listening"
-version = "0.1.0"
+version = "0.1.1"
 description = "Patient listening for OpenVoiceOS skills: hear a late answer without the wake word, the OVOS way (the listener's hybrid mode), with a kind \"take your time\". Made for Emkay, works on any OpenVoiceOS."
 readme = "README.md"
 license = {text = "Apache-2.0"}

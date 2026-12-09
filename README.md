@@ -1,4 +1,4 @@
-# <img src='icon.png' card_color='#546E7A' width='50' height='50' style='vertical-align:bottom'/> Patient listening
+# <img src='https://raw.githubusercontent.com/emkay-voice/ovos-patient-listening/main/icon.png' card_color='#546E7A' width='50' height='50' style='vertical-align:bottom'/> Patient listening
 
 A small library for OpenVoiceOS skills that wait for an answer: a child working
 out a sum, a player thinking about the next move. The answer is heard when it
