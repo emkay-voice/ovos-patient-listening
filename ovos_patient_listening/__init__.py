@@ -40,6 +40,18 @@ And it is patient: after a while it says "take your time", later "are you
 still there?", and after that it stops listening without the wake word and
 waits quietly. How long is a setting (``answer_seconds``).
 
+The same for everyone who waits, in a lesson or a game:
+
+* **A break.** "I need a break" (``pause.voc``) starts a break: "Okay. We take
+  a break. Say 'ready' when you want to go on." Only "ready" (``ready.voc``)
+  ends it – what else is said at the table is let be. After ``break_seconds``
+  of quiet it waits for the wake word instead, still on the break.
+* **Calm mode.** When it is on, there is half as long again to answer
+  (``calm_factor``). It is the skill's setting ``calm`` when there is one, else
+  the calm mode of the device's current learner in ovos-teacher-core (only
+  read, so it needs no ovos-teacher-core) – set once in a teacher's control
+  panel, it is the same in the games.
+
 Two ways to use it, both from :class:`PatientListening` mixed into a skill:
 
 * a skill that blocks while it waits (a lesson, a quiz question):
@@ -58,10 +70,14 @@ only, and the wake word during the music.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import queue
 import random
+import re
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -73,7 +89,7 @@ except ImportError:  # older ovos-bus-client
     def dig_for_message():
         return None
 
-__all__ = ["PatientListening", "NOTHING", "line"]
+__all__ = ["PatientListening", "NOTHING", "line", "phrases", "said_any"]
 
 #: What ``until`` in :meth:`PatientListening.wait_listening` returns when
 #: nothing has come yet.
@@ -118,6 +134,44 @@ def line(name: str, lang: Optional[str] = None) -> str:
     return random.choice(lines) if lines else ""
 
 
+def _plain(text: str) -> str:
+    """Lower case, no accents, no punctuation, single spaces – for matching."""
+    text = unicodedata.normalize("NFKD", (text or "").casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^\w]+", " ", text).split())
+
+
+def phrases(name: str, lang: Optional[str] = None) -> list:
+    """The phrases of this library's ``<name>.voc`` in ``lang``, longest first."""
+    folder = _lang_dir(lang)
+    path = folder / f"{name}.voc" if folder else None
+    if not path or not path.is_file():
+        return []
+    found = {_plain(s) for s in path.read_text(encoding="utf-8").splitlines()
+             if s.strip() and not s.lstrip().startswith("#")}
+    return sorted((f for f in found if f), key=len, reverse=True)
+
+
+def said_any(utterance: str, name: str, lang: Optional[str] = None) -> bool:
+    """Whether ``utterance`` holds one of the phrases of ``<name>.voc``, as
+    whole words."""
+    said = f" {_plain(utterance)} "
+    return any(f" {p} " in said for p in phrases(name, lang))
+
+
+def _teacher_calm() -> bool:
+    """Calm mode of the device's current learner in ovos-teacher-core's
+    learners.json – read only; False when there is none."""
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    try:
+        with open(os.path.join(base, "ovos-teacher-core", "learners.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        learner = (data.get("learners") or {}).get(data.get("current") or "")
+        return bool(isinstance(learner, dict) and learner.get("calm"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class PatientListening:
     """Mixed into an OpenVoiceOS skill (OVOSSkill or ConversationalSkill).
 
@@ -130,6 +184,10 @@ class PatientListening:
     answer_seconds: float = 60
     #: While waiting: active again this often – within hybrid's 10 seconds.
     listen_every: float = 6
+    #: Calm mode: this many times ``answer_seconds`` to answer.
+    calm_factor: float = 1.5
+    #: A break: listening for "ready" this long, then the wake word.
+    break_seconds: float = 600
 
     # ---- state ---------------------------------------------------------------
 
@@ -147,6 +205,7 @@ class PatientListening:
                 "remind": True,
                 "reminders": len(REMINDERS),
                 "asking": False,     # get_response waits: it ends the wait itself
+                "on_break": False,   # "I need a break" – until "ready"
             }
         return st
 
@@ -156,6 +215,19 @@ class PatientListening:
             return float((getattr(self, "settings", None) or {}).get(key, default))
         except (TypeError, ValueError):
             return float(default)
+
+    def calm_now(self) -> bool:
+        """Calm mode: the skill's setting ``calm`` when it has one, else the
+        device's current learner's in ovos-teacher-core."""
+        settings = getattr(self, "settings", None) or {}
+        if "calm" in settings:
+            return bool(settings.get("calm"))
+        return _teacher_calm()
+
+    def thinking_seconds(self) -> float:
+        """``answer_seconds``, half as long again in calm mode."""
+        seconds = self._pl_setting("answer_seconds")
+        return seconds * self._pl_setting("calm_factor") if self.calm_now() else seconds
 
     def _pl_message(self, msg_type: str, data: Optional[dict] = None) -> Message:
         """A message for the session the wait belongs to (a satellite's own,
@@ -250,7 +322,7 @@ class PatientListening:
         answer, or :data:`NOTHING` (or raises ``queue.Empty``) when none came.
         ``still()``, if given, is asked between the waits: False ends the wait
         (the skill was stopped). Returns the answer or :data:`NOTHING`."""
-        total = self._pl_setting("answer_seconds") if seconds is None else float(seconds)
+        total = self.thinking_seconds() if seconds is None else float(seconds)
         every = max(3.0, self._pl_setting("listen_every"))
         waited = 0.0
         while waited < total:
@@ -272,15 +344,102 @@ class PatientListening:
                             still: Optional[Callable[[], bool]] = None) -> Any:
         """:meth:`wait_listening`, and after each quiet ``answer_seconds`` a
         reminder – "take your time", then "are you still there?" – up to
-        ``reminders`` of them. Returns the answer or :data:`NOTHING`."""
-        for n in range(max(0, reminders) + 1):
+        ``reminders`` of them. Returns the answer or :data:`NOTHING`.
+
+        "I need a break" is not an answer: the break starts, and when "ready"
+        comes, the wait for the answer starts again (:data:`NOTHING` after a
+        break quiet for ``break_seconds``)."""
+        n = 0
+        while n <= max(0, reminders):
             got = self.wait_listening(until, still=still)
+            if isinstance(got, str) and self.wants_break(got):
+                if not self._pl_break_blocking(until, still):
+                    return NOTHING
+                n = 0
+                continue
             if got is not NOTHING or (still is not None and not still()):
                 return got
             if n < min(reminders, len(REMINDERS)):
                 self._pl_say(REMINDERS[n])
                 self.keep_listening()
+            n += 1
         return NOTHING
+
+    # ---- a break ------------------------------------------------------------------
+
+    def wants_break(self, utterance: str) -> bool:
+        """"I need a break" (``pause.voc``) in what was said."""
+        return said_any(utterance, "pause", getattr(self, "lang", None))
+
+    def is_ready(self, utterance: str) -> bool:
+        """"Ready" (``ready.voc``) in what was said – the end of a break."""
+        return said_any(utterance, "ready", getattr(self, "lang", None))
+
+    @property
+    def on_break(self) -> bool:
+        return bool(self._pl()["on_break"])
+
+    def _pl_break_blocking(self, until, still) -> bool:
+        """A break while a question waits: True when "ready" came."""
+        self._pl_say("break_start")
+        self.keep_listening()
+        left = self._pl_setting("break_seconds")
+        while left > 0:
+            got = self.wait_listening(until, seconds=min(left, self.thinking_seconds()), still=still)
+            if still is not None and not still():
+                return False
+            if isinstance(got, str) and self.is_ready(got):
+                self._pl_say("break_back")
+                self.keep_listening()
+                return True
+            if got is NOTHING:
+                left -= min(left, self.thinking_seconds())
+            self.keep_listening()
+        return False
+
+    def take_break(self, message: Optional[Message] = None, listen: bool = True):
+        """For a skill whose turns come by converse: "Okay. We take a break.
+        Say 'ready' ..." – listening for "ready" without the wake word for
+        ``break_seconds``, then with it. :meth:`break_turn` does it for you.
+        ``listen=False``: with the wake word all along (music the listener
+        would hear)."""
+        st = self._pl()
+        self.answered()
+        self._pl_say("break_start")
+        st["on_break"] = True
+        if listen:
+            self.listen_on(message)
+        else:
+            self.listen_as_before()
+        st.update(waiting=True, waited=0.0, round=0, remind=False, asking=False)
+        try:
+            self.activate()
+        except Exception:
+            pass
+        self._pl_next_tick()
+
+    def break_turn(self, utterance: str, message: Optional[Message] = None,
+                   listen: bool = True) -> Optional[str]:
+        """Call first with each turn of a skill whose turns come by converse:
+
+        * ``"break"`` – a break started ("I need a break"),
+        * ``"waiting"`` – on a break, and this wasn't "ready": let it be,
+        * ``"back"`` – "ready": the break is over ("Good. We go on."); ask again,
+        * ``None`` – a turn like any other."""
+        st = self._pl()
+        if st["on_break"]:
+            if self.is_ready(utterance):
+                st["on_break"] = False
+                self._pl_say("break_back")
+                return "back"
+            if st["on"]:                      # still listening for "ready": on with it
+                st["waiting"] = True
+                self._pl_next_tick()
+            return "waiting"
+        if self.wants_break(utterance):
+            self.take_break(message, listen=listen)
+            return "break"
+        return None
 
     # ---- a skill whose answers come by converse --------------------------------------
 
@@ -293,6 +452,7 @@ class PatientListening:
         ``listen=False``: only the reminders, with the wake word – for a skill
         playing music on a device that would hear it (no echo cancellation)."""
         st = self._pl()
+        st["on_break"] = False                # a new question: any break is over
         if listen:
             self.listen_on(message)
         else:
@@ -316,7 +476,7 @@ class PatientListening:
             per_try = float(self.config_core.get("skills", {}).get("get_response_timeout", 20))
         except Exception:
             per_try = 20.0
-        total = self._pl_setting("answer_seconds") * (max(0, reminders) + 1)
+        total = self.thinking_seconds() * (max(0, reminders) + 1)
         kwargs.setdefault("num_retries", max(1, math.ceil(total / max(per_try, 1.0))))
         self.listen_on()
         st.update(waiting=True, waited=0.0, round=0, remind=reminders > 0,
@@ -341,7 +501,8 @@ class PatientListening:
 
     def done_waiting(self):
         """No more questions (the game ended, or was stopped): no reminders,
-        and the listener's mode as it was."""
+        no break, and the listener's mode as it was."""
+        self._pl()["on_break"] = False
         self.answered()
         self.listen_as_before()
 
@@ -362,7 +523,15 @@ class PatientListening:
         if not st["waiting"]:
             return
         st["waited"] += max(3.0, self._pl_setting("listen_every"))
-        if st["waited"] >= self._pl_setting("answer_seconds"):
+        if st["on_break"]:                    # no reminders; after a long quiet the wake word
+            if st["waited"] >= self._pl_setting("break_seconds"):
+                st["waiting"] = False
+                self.listen_as_before()
+                return
+            self.keep_listening()
+            self._pl_next_tick()
+            return
+        if st["waited"] >= self.thinking_seconds():
             st["waited"] = 0.0
             st["round"] += 1
             if st["round"] > st["reminders"]:

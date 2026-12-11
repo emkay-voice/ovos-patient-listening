@@ -34,6 +34,19 @@ you still there?", and after that it waits quietly – the wake word again. The
 lines are in all of Emkay's languages; a skill with its own
 `take_your_time.dialog`, `still_there.dialog` or `waiting.dialog` uses its own.
 
+**A break.** "I need a break" ("jeg har brug for en pause", `pause.voc`)
+starts a break, the same in lessons and games: "Okay. We take a break. Say
+'ready' when you want to go on." Only "ready" (`ready.voc`) ends it – "Good.
+We go on." – and what else is said at the table is let be. After
+`break_seconds` (10 minutes) of quiet it waits for the wake word instead,
+still on the break, so "hey Mycroft, ready" goes on.
+
+**Calm mode.** Half as long again to answer (`calm_factor`). It is the skill's
+setting `calm` when it has one, else the calm mode of the device's current
+learner in [ovos-teacher-core](https://github.com/emkay-voice/ovos-teacher-core)
+(its `learners.json`, only read – the library doesn't need ovos-teacher-core).
+Set once in a teacher's control panel, it is the same in the games.
+
 **Not while music plays.** In hybrid mode the listener hears everything, and a
 band would be heard as words. A skill with music (the jam band, karaoke, the
 exercise coach) uses it for its questions, and the wake word during the music.
@@ -54,6 +67,12 @@ class ChessSkill(PatientListening, ConversationalSkill):
 
     def converse(self, message=None):
         self.answered()
+        utterance = message.data["utterances"][0]
+        turn = self.break_turn(utterance)       # "I need a break" … "ready"
+        if turn == "back":
+            self.your_move(self.where_we_are())
+        if turn:
+            return True
         ...
 
     def end(self):
@@ -77,7 +96,11 @@ if answer is NOTHING:
 | `listen_on()` / `listen_as_before()` | hybrid while waiting, and back |
 | `keep_listening()` | active again (and `mycroft.mic.listen` on a listener without modes) |
 | `wait_listening(until)` | wait `answer_seconds`, listening on |
-| `wait_with_reminders(until, reminders=2)` | the same, with "take your time" and "are you still there?" |
+| `wait_with_reminders(until, reminders=2)` | the same, with "take your time" and "are you still there?" – and a break, if one is asked for |
+| `break_turn(utterance, listen=True)` | first in each turn by converse: `"break"`, `"waiting"`, `"back"` or `None` |
+| `take_break()` / `on_break` | a break started by the skill itself / whether one is on |
+| `wants_break(utterance)` / `is_ready(utterance)` | "I need a break" / "ready" in what was said |
+| `calm_now()` / `thinking_seconds()` | calm mode / `answer_seconds`, half as long again in calm mode |
 | `wait_patiently()` / `answered()` / `done_waiting()` | for skills whose answers come by converse; uses the skill's scheduler. `listen=False`: only the reminders (music playing on a device without echo cancellation) |
 | `ask_patiently(dialog, reminders=2)` | `get_response()`, patiently: hybrid while it waits, the reminders, the mode as before afterwards |
 
@@ -90,6 +113,9 @@ panel shows them alike:
 |---|---|---|
 | `answer_seconds` | 60 | Quiet seconds before each reminder, and before waiting quietly |
 | `listen_every` | 6 | How often the skill makes itself active again (keep it under hybrid's 10) |
+| `calm_factor` | 1.5 | Calm mode: this many times `answer_seconds` |
+| `break_seconds` | 600 | A break: listening for "ready" this long, then the wake word |
+| `calm` | – | Calm mode on or off for this skill; unset: the current learner's in ovos-teacher-core |
 
 A skill can set its own defaults as class attributes.
 

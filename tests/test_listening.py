@@ -7,7 +7,7 @@ import pytest
 from ovos_bus_client.message import Message
 from ovos_utils.fakebus import FakeBus
 
-from ovos_patient_listening import NOTHING, PatientListening, line, LOCALE
+from ovos_patient_listening import NOTHING, PatientListening, line, phrases, said_any, LOCALE
 
 LANGS = json.loads((Path(__file__).parent / "languages.json").read_text())["languages"]
 
@@ -52,6 +52,13 @@ def listener(bus, mode):
 @pytest.fixture
 def bus():
     return FakeBus()
+
+
+@pytest.fixture(autouse=True)
+def no_learners(tmp_path, monkeypatch):
+    """No ovos-teacher-core learners of the machine the tests run on."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    return tmp_path
 
 
 def test_wakeword_becomes_hybrid_and_back(bus):
@@ -178,8 +185,10 @@ def test_language_falls_back():
 
 @pytest.mark.parametrize("lang", LANGS)
 def test_every_emkay_language(lang):
-    for name in ("take_your_time", "still_there", "waiting"):
+    for name in ("take_your_time", "still_there", "waiting", "break_start", "break_back"):
         assert line_all(name, lang), f"{lang}/{name}.dialog"
+    for name in ("pause", "ready"):
+        assert phrases(name, lang), f"{lang}/{name}.voc"
 
 
 def line_all(name, lang):
@@ -214,3 +223,98 @@ def test_reminders_only_with_the_wake_word(bus):
     for _ in range(3):
         s.tick()
     assert sent == [] and opened == [] and len(s.spoken) == 1
+
+
+# ---- a break -------------------------------------------------------------------
+
+def test_break_words():
+    assert said_any("Jeg har brug for en pause", "pause", "da-DK")
+    assert said_any("I need a break!", "pause", "en-US")
+    assert not said_any("flyt den røde brik", "pause", "da-DK")
+    assert said_any("Klar!", "ready", "da-DK")
+    assert said_any("je suis pret", "ready", "fr-FR")        # without the accent too
+    assert not said_any("klarer du den", "ready", "da-DK")   # whole words only
+
+
+def test_a_break_in_a_game(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    s.wait_patiently()
+    s.answered()                                             # converse took a turn
+    assert s.break_turn("jeg har brug for en pause") == "break"
+    assert s.on_break and sent == ["hybrid"] and "klar" in s.spoken[-1]
+    for _ in range(10):                                      # 30 quiet seconds: no reminders
+        s.tick()
+    assert len(s.spoken) == 1
+    s.answered()
+    assert s.break_turn("hvem skal slå nu") == "waiting"     # table talk is let be
+    assert s.on_break and "patient_listening.tick" in s.scheduled
+    s.answered()
+    assert s.break_turn("klar") == "back" and not s.on_break
+    assert s.spoken[-1] == "Godt. Vi fortsætter."
+    assert s.break_turn("seks") is None
+
+
+def test_a_long_quiet_break_waits_for_the_wake_word(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    s.break_seconds = 12
+    s.take_break()
+    for _ in range(4):
+        s.tick()
+    assert sent == ["hybrid", "wakeword"] and s.on_break and not s.scheduled
+    assert s.break_turn("hvad sagde du") == "waiting" and not s.scheduled
+    assert s.break_turn("klar") == "back"
+
+
+def test_a_break_with_music_keeps_the_wake_word(bus):
+    sent, _ = listener(bus, "wakeword")
+    s = Skill(bus)
+    assert s.break_turn("pause", listen=False) == "break"
+    assert sent == [] and s.on_break
+
+
+def test_done_waiting_ends_a_break(bus):
+    listener(bus, "wakeword")
+    s = Skill(bus)
+    s.take_break()
+    s.done_waiting()
+    assert not s.on_break
+
+
+def test_a_break_while_a_question_waits(bus, monkeypatch):
+    listener(bus, "wakeword")
+    s = Skill(bus)
+    heard = queue.Queue()
+    for said in ("jeg har brug for en pause", "hvad er klokken", "klar", "12"):
+        heard.put(said)
+    monkeypatch.setattr(s, "keep_listening", lambda: None)
+    got = s.wait_with_reminders(lambda t: heard.get(timeout=0.01))
+    assert got == "12"
+    assert "klar" in s.spoken[0] and s.spoken[1] == "Godt. Vi fortsætter."
+
+
+# ---- calm mode -----------------------------------------------------------------
+
+def test_calm_mode_gives_more_time(bus, no_learners):
+    s = Skill(bus)
+    assert s.thinking_seconds() == 9
+    folder = no_learners / "ovos-teacher-core"
+    folder.mkdir()
+    (folder / "learners.json").write_text(json.dumps(
+        {"current": "sofie", "learners": {"sofie": {"name": "Sofie", "calm": True}}}))
+    assert s.calm_now() and s.thinking_seconds() == 13.5
+    s.settings["calm"] = False                               # the skill's own setting wins
+    assert s.thinking_seconds() == 9
+
+
+def test_calm_mode_in_the_reminders(bus, no_learners):
+    listener(bus, "wakeword")
+    s = Skill(bus)
+    s.settings["calm"] = True
+    s.wait_patiently()
+    for _ in range(4):                                       # 12 s: not yet 13.5
+        s.tick()
+    assert s.spoken == []
+    s.tick()
+    assert len(s.spoken) == 1
