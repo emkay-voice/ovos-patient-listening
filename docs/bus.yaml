@@ -1,6 +1,13 @@
 # The bus messages this repo sends and hears – read by the Emkay technical manual
 # (emkay.ai/technical-manual), format: github.com/emkay-voice/design/blob/main/guide/bus.md
 
+emits:
+  mycroft.mic.listen:
+    when: listens again for the rest of what the user was saying
+  recognizer_loop:state.get:
+    when: asks the listener's mode
+  recognizer_loop:state.set:
+    when: sets the listener's mode – listens longer while the user is still talking
 listens:
   recognizer_loop:state:
     does: 'the listener''s answer: its mode and state'
